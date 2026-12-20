@@ -160,3 +160,5 @@ jobs:
           print('TEST_IDENTITY_SHA256',hashlib.sha256(json.dumps(identities,separators=(',',':')).encode()).hexdigest())
           assert all(r['exitCode']==0 for r in rows) and not counts['failed'], 'Test failures; not valid savings proof'
           PY2
+
+# Repeat measurement: same immutable assignments and runner configuration.
