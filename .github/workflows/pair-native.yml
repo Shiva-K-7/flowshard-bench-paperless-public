@@ -1,4 +1,4 @@
-name: Paperless native build and 2x4
+name: Paperless native build and 3x4
 on:
   push:
     branches: [bench/paperless-build-pair-23]
@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     env:
       SHARD: ${{ matrix.shard }}
     steps:
@@ -76,7 +76,7 @@ jobs:
           # Baseline tests need no service credentials.
           start=$(date +%s%3N)
           set +e
-          pnpm exec jest --max-workers=4 --shard="$SHARD/2" --json --outputFile="$RUNNER_TEMP/reports/native.json"
+          pnpm exec jest --max-workers=4 --shard="$SHARD/3" --json --outputFile="$RUNNER_TEMP/reports/native.json"
           status=$?
           set -e
           end=$(date +%s%3N)
@@ -120,7 +120,7 @@ jobs:
           base=pathlib.Path('evidence')
           expected=(base/'manifest/manifest.txt').read_text().splitlines()
           rows=[json.loads(p.read_text()) for p in sorted(base.glob('evidence-*/evidence.json'))]
-          assert len(rows)==2 and {r['shard'] for r in rows}=={1,2}, 'Missing shard evidence'
+          assert len(rows)==3 and {r['shard'] for r in rows}=={1,2,3}, 'Missing shard evidence'
           assert len({r['vcpus'] for r in rows})==1, 'Mismatched runner CPU counts'
           suites=[s for r in rows for s in r['suites']]
           assert collections.Counter(s['file'] for s in suites)==collections.Counter(expected), 'Missing or duplicated suites'
