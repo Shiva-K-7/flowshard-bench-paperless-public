@@ -1,5 +1,5 @@
 name: Paperless pinned Angular compiler and live planning comparison
-run-name: 'Paperless 3x4 hit on pinned upstream'
+run-name: 'Paperless 3x4 native on pinned upstream'
 on:
   push:
     branches: ['proof/cache-angular-dec25']
@@ -7,8 +7,8 @@ on:
 permissions:
   contents: read
 env:
-  MODE: live
-  CACHE_TRIAL: hit
+  MODE: native
+  CACHE_TRIAL: native
 defaults:
   run:
     shell: bash
