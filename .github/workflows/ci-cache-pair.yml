@@ -1,0 +1,267 @@
+name: Paperless pinned Angular compiler and live planning comparison
+run-name: 'Paperless 3x4 native on pinned upstream'
+on:
+  push:
+    branches: ['proof/cache-angular-dec25']
+    paths: ['.github/workflows/ci-cache-pair.yml']
+permissions:
+  contents: read
+env:
+  MODE: native
+  CACHE_TRIAL: native
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    timeout-minutes: 25
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: paperless-ngx/paperless-ngx
+          ref: 78b2e38e505f369c2e44d7b83dcb81c42f37d520
+          path: upstream
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: upstream/src-ui/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - name: Install pinned upstream
+        working-directory: upstream/src-ui
+        run: |
+          pnpm install --frozen-lockfile
+      - name: Identify locked build environment
+        working-directory: upstream/src-ui
+        id: angular
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 78b2e38e505f369c2e44d7b83dcb81c42f37d520
+          echo 'ca7d8f7f377efc046d94785bb50bb334f540016305dcf1909f44a6294870b387  pnpm-lock.yaml' | sha256sum --check
+          node --version > "$RUNNER_TEMP/node.txt"
+          echo "runtime=$(cat "$RUNNER_TEMP/node.txt")" >> "$GITHUB_OUTPUT"
+          date +%s%3N > "$RUNNER_TEMP/before-restore"
+      - name: Restore or populate Angular compiler cache
+        if: env.MODE == 'live'
+        id: compiler
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: upstream/src-ui/.angular/cache
+          key: paperless-ng-v1-78b2e38e505f369c2e44d7b83dcb81c42f37d520-${{ runner.os }}-${{ runner.arch }}-${{ steps.angular.outputs.runtime }}-${{ hashFiles('upstream/src-ui/pnpm-lock.yaml', 'upstream/src-ui/angular.json', 'upstream/src-ui/tsconfig*.json') }}
+      - name: Compile frontend
+        working-directory: upstream/src-ui
+        env:
+          HIT: ${{ steps.compiler.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          date +%s%3N > "$RUNNER_TEMP/after-restore"
+          if [[ "$MODE" == live ]]; then
+            if [[ "$CACHE_TRIAL" == hit ]]; then
+              test "$HIT" = true
+              test -d .angular/cache
+            else
+              test "$HIT" != true
+              test ! -e .angular/cache
+            fi
+            cp angular.json "$RUNNER_TEMP/original-angular.json"
+            trap 'cp "$RUNNER_TEMP/original-angular.json" angular.json' EXIT
+            pnpm exec ng config cli.cache.environment ci
+          fi
+          date +%s%3N > "$RUNNER_TEMP/before-compile"
+          /usr/bin/time -f '%U %S %M' -o "$RUNNER_TEMP/build-usage" pnpm run build
+          date +%s%3N > "$RUNNER_TEMP/after-compile"
+          if [[ "$MODE" == live ]]; then test -d .angular/cache; fi
+          printf '%s' "$HIT" > "$RUNNER_TEMP/cache-hit"
+      - name: Hash all regular frontend outputs
+        working-directory: upstream/src-ui
+        run: |
+          set -euo pipefail
+          test -f dist/paperless-ui/en-US/index.html || test -n "$(find dist/paperless-ui -type f -name index.html -print -quit)"
+          test -z "$(find dist ! -type d ! -type f -print -quit)"
+          find dist -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum > "$RUNNER_TEMP/build-files"
+          test -s "$RUNNER_TEMP/build-files"
+          python3 - <<'PY'
+          import os,pathlib,json,hashlib
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          def value(key): return (root/key).read_text().strip()
+          def delta(begin,end): return int(value(end))-int(value(begin))
+          files=(root/'build-files').read_bytes()
+          user,system,rss=value('build-usage').split()
+          row=dict(trial=os.environ['CACHE_TRIAL'],mode=os.environ['MODE'],node=value('node.txt'),
+            vcpus=len(os.sched_getaffinity(0)),cpuSec=float(user)+float(system),maxRssKiB=int(rss),
+            hit=value('cache-hit')=='true',compileMs=delta('before-compile','after-compile'),
+            restoreStepMs=delta('before-restore','after-restore'),configureMs=delta('after-restore','before-compile'),
+            count=len(files.splitlines()),sha256=hashlib.sha256(files).hexdigest())
+          print(json.dumps(row))
+          (root/'build.json').write_text(json.dumps(row))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-evidence
+          path: ${{ runner.temp }}/build.json
+          if-no-files-found: error
+      - name: Discover exact manifest
+        working-directory: upstream/src-ui
+        run: |
+          pnpm exec jest --listTests | grep '^/' | sed "s|^$PWD/||" | sort -u > "$RUNNER_TEMP/manifest.txt"
+          test -s "$RUNNER_TEMP/manifest.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest
+          path: ${{ runner.temp }}/manifest.txt
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - name: Verify preview and request actual assignments before checkout
+        if: env.MODE == 'live'
+        shell: bash
+        env:
+          KEY: ${{ secrets.FLOWSHARD_API_KEY }}
+          ACCESS: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$KEY"
+          preview=https://flowshard-git-feature-setup-wor-04f7ea-shivas-projects-575e6617.vercel.app
+          rev=42a859c7c431803c058568cbbe3110a9c494e7f8938738f4d3a7adcd09ff8998
+          opts=(--silent --show-error --proto '=https' --max-time 30 -H "x-vercel-protection-bypass: $ACCESS")
+          curl "${opts[@]}" -f -H "x-flowshard-expected-revision: $rev" "$preview/api/health" | jq -e '.ok and .revisionMatches' >/dev/null
+          echo "Verified revision $rev"
+          cd "$RUNNER_TEMP"
+          echo 'WyJzcmMvYXBwL2FwcC5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvYWRtaW4vY29uZmlnL2NvbmZpZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvYWRtaW4vbG9ncy9sb2dzLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9hZG1pbi9zZXR0aW5ncy9zZXR0aW5ncy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvYWRtaW4vdGFza3MvdGFza3MuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2FkbWluL3RyYXNoL3RyYXNoLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9hZG1pbi91c2Vycy1ncm91cHMvdXNlcnMtZ3JvdXBzLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9hcHAtZnJhbWUvYXBwLWZyYW1lLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9hcHAtZnJhbWUvZ2xvYmFsLXNlYXJjaC9nbG9iYWwtc2VhcmNoLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9hcHAtZnJhbWUvdG9hc3RzLWRyb3Bkb3duL3RvYXN0cy1kcm9wZG93bi5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY2hhdC9jaGF0L2NoYXQuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9ib290c3RyYXAtaWNvbi9ib290c3RyYXAtaWNvbi5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2NsZWFyYWJsZS1iYWRnZS9jbGVhcmFibGUtYmFkZ2UuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9jb25maXJtLWJ1dHRvbi9jb25maXJtLWJ1dHRvbi5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2NvbmZpcm0tZGlhbG9nL2NvbmZpcm0tZGlhbG9nLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vY29uZmlybS1kaWFsb2cvbWVyZ2UtYXMtdmVyc2lvbnMtY29uZmlybS1kaWFsb2cvbWVyZ2UtYXMtdmVyc2lvbnMtY29uZmlybS1kaWFsb2cuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9jb25maXJtLWRpYWxvZy9tZXJnZS1jb25maXJtLWRpYWxvZy9tZXJnZS1jb25maXJtLWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2NvbmZpcm0tZGlhbG9nL3Bhc3N3b3JkLXJlbW92YWwtY29uZmlybS1kaWFsb2cvcGFzc3dvcmQtcmVtb3ZhbC1jb25maXJtLWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2NvbmZpcm0tZGlhbG9nL3JlcHJvY2Vzcy1jb25maXJtLWRpYWxvZy9yZXByb2Nlc3MtY29uZmlybS1kaWFsb2cuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9jb25maXJtLWRpYWxvZy9yb3RhdGUtY29uZmlybS1kaWFsb2cvcm90YXRlLWNvbmZpcm0tZGlhbG9nLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vY29uZmlybS1kaWFsb2cvcnVuLXdvcmtmbG93LWNvbmZpcm0tZGlhbG9nL3J1bi13b3JrZmxvdy1jb25maXJtLWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2NvbmZpcm0tZGlhbG9nL3pvbmUtb2NyLWNvbmZpcm0tZGlhbG9nL3pvbmUtb2NyLWNvbmZpcm0tZGlhbG9nLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vY3VzdG9tLWZpZWxkLWRpc3BsYXkvY3VzdG9tLWZpZWxkLWRpc3BsYXkuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9jdXN0b20tZmllbGRzLWRyb3Bkb3duL2N1c3RvbS1maWVsZHMtZHJvcGRvd24uY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9jdXN0b20tZmllbGRzLXF1ZXJ5LWRyb3Bkb3duL2N1c3RvbS1maWVsZHMtcXVlcnktZHJvcGRvd24uY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9kYXRlcy1kcm9wZG93bi9kYXRlcy1kcm9wZG93bi5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2VkaXQtZGlhbG9nL2NvcnJlc3BvbmRlbnQtZWRpdC1kaWFsb2cvY29ycmVzcG9uZGVudC1lZGl0LWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2VkaXQtZGlhbG9nL2N1c3RvbS1maWVsZC1lZGl0LWRpYWxvZy9jdXN0b20tZmllbGQtZWRpdC1kaWFsb2cuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9lZGl0LWRpYWxvZy9kb2N1bWVudC10eXBlLWVkaXQtZGlhbG9nL2RvY3VtZW50LXR5cGUtZWRpdC1kaWFsb2cuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9lZGl0LWRpYWxvZy9lZGl0LWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2VkaXQtZGlhbG9nL2dyb3VwLWVkaXQtZGlhbG9nL2dyb3VwLWVkaXQtZGlhbG9nLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vZWRpdC1kaWFsb2cvbWFpbC1hY2NvdW50LWVkaXQtZGlhbG9nL21haWwtYWNjb3VudC1lZGl0LWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2VkaXQtZGlhbG9nL21haWwtcnVsZS1lZGl0LWRpYWxvZy9tYWlsLXJ1bGUtZWRpdC1kaWFsb2cuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9lZGl0LWRpYWxvZy9zdG9yYWdlLXBhdGgtZWRpdC1kaWFsb2cvc3RvcmFnZS1wYXRoLWVkaXQtZGlhbG9nLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vZWRpdC1kaWFsb2cvdGFnLWVkaXQtZGlhbG9nL3RhZy1lZGl0LWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2VkaXQtZGlhbG9nL3VzZXItZWRpdC1kaWFsb2cvdXNlci1lZGl0LWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2VkaXQtZGlhbG9nL3dvcmtmbG93LWVkaXQtZGlhbG9nL3dvcmtmbG93LWVkaXQtZGlhbG9nLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vZW1haWwtZG9jdW1lbnQtZGlhbG9nL2VtYWlsLWRvY3VtZW50LWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2ZpbHRlcmFibGUtZHJvcGRvd24vZmlsdGVyYWJsZS1kcm9wZG93bi5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2ZpbHRlcmFibGUtZHJvcGRvd24vdG9nZ2xlYWJsZS1kcm9wZG93bi1idXR0b24vdG9nZ2xlYWJsZS1kcm9wZG93bi1idXR0b24uY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9oaWRkZW4tdGFncy1iYWRnZS9oaWRkZW4tdGFncy1iYWRnZS5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2hvdGtleS1kaWFsb2cvaG90a2V5LWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2lucHV0L2Fic3RyYWN0LWlucHV0LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9pbnB1dC9jaGVjay9jaGVjay5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2lucHV0L2NvbG9yL2NvbG9yLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vaW5wdXQvY3VzdG9tLWZpZWxkcy12YWx1ZXMvY3VzdG9tLWZpZWxkcy12YWx1ZXMuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9pbnB1dC9kYXRlL2RhdGUuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9pbnB1dC9kb2N1bWVudC1saW5rL2RvY3VtZW50LWxpbmsuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9pbnB1dC9kcmFnLWRyb3Atc2VsZWN0L2RyYWctZHJvcC1zZWxlY3QuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9pbnB1dC9lbnRyaWVzL2VudHJpZXMuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9pbnB1dC9maWxlL2ZpbGUuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9pbnB1dC9pbnB1dC1ldmVudHMuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2lucHV0L21vbmV0YXJ5L21vbmV0YXJ5LmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vaW5wdXQvbnVtYmVyL251bWJlci5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2lucHV0L3Bhc3N3b3JkL3Bhc3N3b3JkLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vaW5wdXQvcGVybWlzc2lvbnMvcGVybWlzc2lvbnMtZm9ybS9wZXJtaXNzaW9ucy1mb3JtLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vaW5wdXQvcGVybWlzc2lvbnMvcGVybWlzc2lvbnMtZ3JvdXAvcGVybWlzc2lvbnMtZ3JvdXAuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9pbnB1dC9wZXJtaXNzaW9ucy9wZXJtaXNzaW9ucy11c2VyL3Blcm1pc3Npb25zLXVzZXIuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9pbnB1dC9zZWxlY3Qvc2VsZWN0LmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vaW5wdXQvc3dpdGNoL3N3aXRjaC5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2lucHV0L3RhZ3MvdGFncy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2lucHV0L3RleHQvdGV4dC5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2lucHV0L3RleHRhcmVhL3RleHRhcmVhLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vaW5wdXQvdXJsL3VybC5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL2xvZ28vbG9nby5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL3BhZ2UtaGVhZGVyL3BhZ2UtaGVhZGVyLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vcGRmLWVkaXRvci9wZGYtZWRpdG9yLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vcGRmLXZpZXdlci9wZGYtdmlld2VyLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vcGVybWlzc2lvbnMtZGlhbG9nL3Blcm1pc3Npb25zLWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL3Blcm1pc3Npb25zLWZpbHRlci1kcm9wZG93bi9wZXJtaXNzaW9ucy1maWx0ZXItZHJvcGRvd24uY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9wZXJtaXNzaW9ucy1zZWxlY3QvcGVybWlzc2lvbnMtc2VsZWN0LmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vcHJldmlldy1wb3B1cC9wcmV2aWV3LXBvcHVwLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vcHJvZmlsZS1lZGl0LWRpYWxvZy9wcm9maWxlLWVkaXQtZGlhbG9nLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vcmVsZWFzZS1ub3Rlcy1kaWFsb2cvcmVsZWFzZS1ub3Rlcy1kaWFsb2cuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi9zaGFyZS1saW5rLWJ1bmRsZS1kaWFsb2cvc2hhcmUtbGluay1idW5kbGUtZGlhbG9nLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vc2hhcmUtbGlua3MtZGlhbG9nL3NoYXJlLWxpbmtzLWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvY29tbW9uL3N1Z2dlc3Rpb25zLWRyb3Bkb3duL3N1Z2dlc3Rpb25zLWRyb3Bkb3duLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vc3lzdGVtLXN0YXR1cy1kaWFsb2cvc3lzdGVtLXN0YXR1cy1kaWFsb2cuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi90YWcvdGFnLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vdG9hc3QvdG9hc3QuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2NvbW1vbi90b2FzdHMvdG9hc3RzLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9jb21tb24vdXBsb2FkLXN0YXR1cy10cmF5L3VwbG9hZC1zdGF0dXMtdHJheS5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvZGFzaGJvYXJkL2Rhc2hib2FyZC5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvZGFzaGJvYXJkL3dpZGdldHMvc2F2ZWQtdmlldy13aWRnZXQvc2F2ZWQtdmlldy13aWRnZXQuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2Rhc2hib2FyZC93aWRnZXRzL3N0YXRpc3RpY3Mtd2lkZ2V0L3N0YXRpc3RpY3Mtd2lkZ2V0LmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9kYXNoYm9hcmQvd2lkZ2V0cy91cGxvYWQtZmlsZS13aWRnZXQvdXBsb2FkLWZpbGUtd2lkZ2V0LmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9kYXNoYm9hcmQvd2lkZ2V0cy93ZWxjb21lLXdpZGdldC93ZWxjb21lLXdpZGdldC5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvZGFzaGJvYXJkL3dpZGdldHMvd2lkZ2V0LWZyYW1lL3dpZGdldC1mcmFtZS5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvZG9jdW1lbnQtYXNuL2RvY3VtZW50LWFzbi5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvZG9jdW1lbnQtZGV0YWlsL2RvY3VtZW50LWJhcmNvZGVzL2RvY3VtZW50LWJhcmNvZGVzLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9kb2N1bWVudC1kZXRhaWwvZG9jdW1lbnQtZGV0YWlsLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9kb2N1bWVudC1kZXRhaWwvZG9jdW1lbnQtaGlzdG9yeS9kb2N1bWVudC1oaXN0b3J5LmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9kb2N1bWVudC1kZXRhaWwvZG9jdW1lbnQtdmVyc2lvbi1kcm9wZG93bi9hZGQtZXhpc3RpbmctZG9jdW1lbnQtdmVyc2lvbi1kaWFsb2cvYWRkLWV4aXN0aW5nLWRvY3VtZW50LXZlcnNpb24tZGlhbG9nLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9kb2N1bWVudC1kZXRhaWwvZG9jdW1lbnQtdmVyc2lvbi1kcm9wZG93bi9kb2N1bWVudC12ZXJzaW9uLWRyb3Bkb3duLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9kb2N1bWVudC1kZXRhaWwvbWV0YWRhdGEtY29sbGFwc2UvbWV0YWRhdGEtY29sbGFwc2UuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2RvY3VtZW50LWxpc3QvYnVsay1lZGl0b3IvYnVsay1lZGl0b3IuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2RvY3VtZW50LWxpc3QvYnVsay1lZGl0b3IvY3VzdG9tLWZpZWxkcy1idWxrLWVkaXQtZGlhbG9nL2N1c3RvbS1maWVsZHMtYnVsay1lZGl0LWRpYWxvZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvZG9jdW1lbnQtbGlzdC9kb2N1bWVudC1jYXJkLWxhcmdlL2RvY3VtZW50LWNhcmQtbGFyZ2UuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2RvY3VtZW50LWxpc3QvZG9jdW1lbnQtY2FyZC1zbWFsbC9kb2N1bWVudC1jYXJkLXNtYWxsLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9kb2N1bWVudC1saXN0L2RvY3VtZW50LWxpc3QuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL2RvY3VtZW50LWxpc3QvZmlsdGVyLWVkaXRvci9maWx0ZXItZWRpdG9yLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9kb2N1bWVudC1saXN0L3NhdmUtdmlldy1jb25maWctZGlhbG9nL3NhdmUtdmlldy1jb25maWctZGlhbG9nLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9kb2N1bWVudC1ub3Rlcy9kb2N1bWVudC1ub3Rlcy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvZmlsZS1kcm9wL2ZpbGUtZHJvcC5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvbG9hZGluZy1jb21wb25lbnQvbG9hZGluZy5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvbWFuYWdlL2RvY3VtZW50LWF0dHJpYnV0ZXMvY3VzdG9tLWZpZWxkcy9jdXN0b20tZmllbGRzLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9tYW5hZ2UvZG9jdW1lbnQtYXR0cmlidXRlcy9kb2N1bWVudC1hdHRyaWJ1dGVzLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9tYW5hZ2UvZG9jdW1lbnQtYXR0cmlidXRlcy9tYW5hZ2VtZW50LWxpc3QvY29ycmVzcG9uZGVudC1saXN0L2NvcnJlc3BvbmRlbnQtbGlzdC5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvbWFuYWdlL2RvY3VtZW50LWF0dHJpYnV0ZXMvbWFuYWdlbWVudC1saXN0L2RvY3VtZW50LXR5cGUtbGlzdC9kb2N1bWVudC10eXBlLWxpc3QuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL21hbmFnZS9kb2N1bWVudC1hdHRyaWJ1dGVzL21hbmFnZW1lbnQtbGlzdC9tYW5hZ2VtZW50LWxpc3QuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL21hbmFnZS9kb2N1bWVudC1hdHRyaWJ1dGVzL21hbmFnZW1lbnQtbGlzdC9zdG9yYWdlLXBhdGgtbGlzdC9zdG9yYWdlLXBhdGgtbGlzdC5jb21wb25lbnQuc3BlYy50cyIsICJzcmMvYXBwL2NvbXBvbmVudHMvbWFuYWdlL2RvY3VtZW50LWF0dHJpYnV0ZXMvbWFuYWdlbWVudC1saXN0L3RhZy1saXN0L3RhZy1saXN0LmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9tYW5hZ2UvbWFpbC9tYWlsLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9tYW5hZ2UvbWFpbC9wcm9jZXNzZWQtbWFpbC1kaWFsb2cvcHJvY2Vzc2VkLW1haWwtZGlhbG9nLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9tYW5hZ2Uvb2NyLXRlbXBsYXRlcy9vY3ItdGVtcGxhdGUtZWRpdG9yL29jci10ZW1wbGF0ZS1lZGl0b3Item9uZS1saXN0L29jci10ZW1wbGF0ZS1lZGl0b3Item9uZS1saXN0LmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9tYW5hZ2Uvb2NyLXRlbXBsYXRlcy9vY3ItdGVtcGxhdGUtZWRpdG9yL29jci10ZW1wbGF0ZS1lZGl0b3IuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL21hbmFnZS9vY3ItdGVtcGxhdGVzL29jci10ZW1wbGF0ZS1lZGl0b3Ivem9uZS1nZW9tZXRyeS5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9tYW5hZ2Uvb2NyLXRlbXBsYXRlcy9vY3ItdGVtcGxhdGVzLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9tYW5hZ2Uvc2F2ZWQtdmlld3Mvc2F2ZWQtdmlld3MuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL21hbmFnZS9zaGFyZS1saW5rcy9zaGFyZS1saW5rLWJ1bmRsZS1saXN0L3NoYXJlLWxpbmstYnVuZGxlLWxpc3QuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL21hbmFnZS9zaGFyZS1saW5rcy9zaGFyZS1saW5rLWxpc3Qvc2hhcmUtbGluay1saXN0LmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9tYW5hZ2Uvc2hhcmUtbGlua3Mvc2hhcmUtbGlua3MuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9jb21wb25lbnRzL21hbmFnZS93b3JrZmxvd3Mvd29ya2Zsb3dzLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy9ub3QtZm91bmQvbm90LWZvdW5kLmNvbXBvbmVudC5zcGVjLnRzIiwgInNyYy9hcHAvY29tcG9uZW50cy93aXRoLXBlcm1pc3Npb25zL3dpdGgtcGVybWlzc2lvbnMuY29tcG9uZW50LnNwZWMudHMiLCAic3JjL2FwcC9kaXJlY3RpdmVzL2lmLW9iamVjdC1wZXJtaXNzaW9ucy5kaXJlY3RpdmUuc3BlYy50cyIsICJzcmMvYXBwL2RpcmVjdGl2ZXMvaWYtb3duZXIuZGlyZWN0aXZlLnNwZWMudHMiLCAic3JjL2FwcC9kaXJlY3RpdmVzL2lmLXBlcm1pc3Npb25zLmRpcmVjdGl2ZS5zcGVjLnRzIiwgInNyYy9hcHAvZGlyZWN0aXZlcy9zb3J0YWJsZS5kaXJlY3RpdmUuc3BlYy50cyIsICJzcmMvYXBwL2d1YXJkcy9kaXJ0eS1kb2MuZ3VhcmQuc3BlYy50cyIsICJzcmMvYXBwL2d1YXJkcy9kaXJ0eS1mb3JtLmd1YXJkLnNwZWMudHMiLCAic3JjL2FwcC9ndWFyZHMvZGlydHktc2F2ZWQtdmlldy5ndWFyZC5zcGVjLnRzIiwgInNyYy9hcHAvZ3VhcmRzL3Blcm1pc3Npb25zLmd1YXJkLnNwZWMudHMiLCAic3JjL2FwcC9pbnRlcmNlcHRvcnMvYXBpLXZlcnNpb24uaW50ZXJjZXB0b3Iuc3BlYy50cyIsICJzcmMvYXBwL2ludGVyY2VwdG9ycy9hdXRoLWV4cGlyeS5pbnRlcmNlcHRvci5zcGVjLnRzIiwgInNyYy9hcHAvaW50ZXJjZXB0b3JzL2NzcmYuaW50ZXJjZXB0b3Iuc3BlYy50cyIsICJzcmMvYXBwL3BpcGVzL2NvcnJlc3BvbmRlbnQtbmFtZS5waXBlLnNwZWMudHMiLCAic3JjL2FwcC9waXBlcy9jdXN0b20tZGF0ZS5waXBlLnNwZWMudHMiLCAic3JjL2FwcC9waXBlcy9kaXNwbGF5LXRhZ3MucGlwZS5zcGVjLnRzIiwgInNyYy9hcHAvcGlwZXMvZG9jdW1lbnQtdGl0bGUucGlwZS5zcGVjLnRzIiwgInNyYy9hcHAvcGlwZXMvZG9jdW1lbnQtdHlwZS1uYW1lLnBpcGUuc3BlYy50cyIsICJzcmMvYXBwL3BpcGVzL2ZpbGUtc2l6ZS5waXBlLnNwZWMudHMiLCAic3JjL2FwcC9waXBlcy9maWx0ZXIucGlwZS5zcGVjLnRzIiwgInNyYy9hcHAvcGlwZXMvaXMtbnVtYmVyLnBpcGUuc3BlYy50cyIsICJzcmMvYXBwL3BpcGVzL21hcmtkb3duLnBpcGUuc3BlYy50cyIsICJzcmMvYXBwL3BpcGVzL29iamVjdC1uYW1lLnBpcGUuc3BlYy50cyIsICJzcmMvYXBwL3BpcGVzL3NhZmV1cmwucGlwZS5zcGVjLnRzIiwgInNyYy9hcHAvcGlwZXMvc3RvcmFnZS1wYXRoLW5hbWUucGlwZS5zcGVjLnRzIiwgInNyYy9hcHAvcGlwZXMvdXNlcm5hbWUucGlwZS5zcGVjLnRzIiwgInNyYy9hcHAvcGlwZXMveWVzLW5vLnBpcGUuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL2NoYXQuc2VydmljZS5zcGVjLnRzIiwgInNyYy9hcHAvc2VydmljZXMvY29tcG9uZW50LXJvdXRlci5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC9zZXJ2aWNlcy9jb25maWcuc2VydmljZS5zcGVjLnRzIiwgInNyYy9hcHAvc2VydmljZXMvZGphbmdvLW1lc3NhZ2VzLnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL2RvY3VtZW50LWxpc3Qtdmlldy5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC9zZXJ2aWNlcy9ob3Qta2V5LnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL29wZW4tZG9jdW1lbnRzLnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL3Blcm1pc3Npb25zLnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL3Byb2ZpbGUuc2VydmljZS5zcGVjLnRzIiwgInNyYy9hcHAvc2VydmljZXMvcmVzdC9jb3JyZXNwb25kZW50LnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL3Jlc3QvY3VzdG9tLWZpZWxkcy5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC9zZXJ2aWNlcy9yZXN0L2RvY3VtZW50LW5vdGVzLnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL3Jlc3QvZG9jdW1lbnQtdHlwZS5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC9zZXJ2aWNlcy9yZXN0L2RvY3VtZW50LnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL3Jlc3QvZ3JvdXAuc2VydmljZS5zcGVjLnRzIiwgInNyYy9hcHAvc2VydmljZXMvcmVzdC9sb2cuc2VydmljZS5zcGVjLnRzIiwgInNyYy9hcHAvc2VydmljZXMvcmVzdC9tYWlsLWFjY291bnQuc2VydmljZS5zcGVjLnRzIiwgInNyYy9hcHAvc2VydmljZXMvcmVzdC9tYWlsLXJ1bGUuc2VydmljZS5zcGVjLnRzIiwgInNyYy9hcHAvc2VydmljZXMvcmVzdC9vY3ItdGVtcGxhdGUuc2VydmljZS5zcGVjLnRzIiwgInNyYy9hcHAvc2VydmljZXMvcmVzdC9wcm9jZXNzZWQtbWFpbC5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC9zZXJ2aWNlcy9yZXN0L3JlbW90ZS12ZXJzaW9uLnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL3Jlc3Qvc2F2ZWQtdmlldy5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC9zZXJ2aWNlcy9yZXN0L3NlYXJjaC5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC9zZXJ2aWNlcy9yZXN0L3NoYXJlLWxpbmstYnVuZGxlLnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL3Jlc3Qvc2hhcmUtbGluay5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC9zZXJ2aWNlcy9yZXN0L3N0b3JhZ2UtcGF0aC5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC9zZXJ2aWNlcy9yZXN0L3RhZy5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC9zZXJ2aWNlcy9yZXN0L3VzZXIuc2VydmljZS5zcGVjLnRzIiwgInNyYy9hcHAvc2VydmljZXMvcmVzdC93b3JrZmxvdy5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC9zZXJ2aWNlcy9zZXR0aW5ncy5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC9zZXJ2aWNlcy9zeXN0ZW0tc3RhdHVzLnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL3Rhc2stbm90aWZpY2F0aW9uLnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL3Rhc2tzLnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL3RvYXN0LnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL3RyYXNoLnNlcnZpY2Uuc3BlYy50cyIsICJzcmMvYXBwL3NlcnZpY2VzL3VwbG9hZC1kb2N1bWVudHMuc2VydmljZS5zcGVjLnRzIiwgInNyYy9hcHAvc2VydmljZXMvd2Vic29ja2V0LXN0YXR1cy5zZXJ2aWNlLnNwZWMudHMiLCAic3JjL2FwcC91dGlscy9jb2xvci5zcGVjLnRzIiwgInNyYy9hcHAvdXRpbHMvY3VzdG9tLWZpZWxkLXF1ZXJ5LWVsZW1lbnQuc3BlYy50cyIsICJzcmMvYXBwL3V0aWxzL2RvY3VtZW50LW9wZXJhdGlvbi5zcGVjLnRzIiwgInNyYy9hcHAvdXRpbHMvZmlsdGVyLXJ1bGVzLnNwZWMudHMiLCAic3JjL2FwcC91dGlscy9mbGF0dGVuLXRhZ3Muc3BlYy50cyIsICJzcmMvYXBwL3V0aWxzL2h0dHAuc3BlYy50cyIsICJzcmMvYXBwL3V0aWxzL25nYi1kYXRlLXBhcnNlci1mb3JtYXR0ZXIuc3BlYy50cyIsICJzcmMvYXBwL3V0aWxzL25nYi1pbnB1dC1kYXRlLXBpY2tlci1jb25maWcuc3BlYy50cyIsICJzcmMvYXBwL3V0aWxzL25nYi1pc28tZGF0ZS1hZGFwdGVyLnNwZWMudHMiLCAic3JjL2FwcC91dGlscy9wb3BwZXItb3B0aW9ucy5zcGVjLnRzIiwgInNyYy9hcHAvdXRpbHMvcXVlcnktcGFyYW1zLnNwZWMudHMiLCAic3JjL2FwcC91dGlscy90YWctZGlzcGxheS5zcGVjLnRzIiwgInNyYy9hcHAvdXRpbHMvdGV4dC1zZWFyY2guc3BlYy50cyIsICJzcmMvYXBwL3V0aWxzL3ZlcnNpb24uc3BlYy50cyJd' | base64 -d | jq --arg repo "$GITHUB_REPOSITORY" '{repo:$repo,files:.,strategy:"plan",total:3,workers:4}' > request.json
+          code=$(curl "${opts[@]}" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' --data-binary @request.json -o response.json -w '%{http_code}' "$preview/api/plan")
+          echo "Planner HTTP $code"
+          test "$code" = 200
+          python3 - <<'PY'
+          import json,pathlib
+          r=json.load(open('response.json'))
+          q=json.load(open('request.json'))
+          assert r['schemaVersion']==2 and all(q[k]==r[k] for k in ['repo','strategy','total','workers'])
+          shards=r['shards']
+          assert len(shards)==3 and all(isinstance(x,list) and x for x in shards)
+          assert sorted(sum(shards,[]))==sorted(q['files'])
+          pathlib.Path('assignment.json').write_text(json.dumps(shards))
+          PY
+          rm request.json response.json
+      - uses: actions/checkout@v4
+        with:
+          repository: paperless-ngx/paperless-ngx
+          ref: 78b2e38e505f369c2e44d7b83dcb81c42f37d520
+          path: upstream
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: upstream/src-ui/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - name: Install pinned upstream
+        working-directory: upstream/src-ui
+        run: |
+          pnpm install --frozen-lockfile
+      - name: Execute tests
+        working-directory: upstream/src-ui
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports"
+          # Baseline tests need no service credentials.
+          extra=()
+          if [[ "$MODE" == live ]]; then
+            cat > "$RUNNER_TEMP/live.cjs" <<'JS'
+          const path = require('node:path');
+          const bins = require('./assignment.json');
+          const key = t => path.relative(process.cwd(),t.path);
+          module.exports = class {
+            shard(tests,{shardIndex,shardCount}) {
+              const lookup = new Map(tests.map(t=>[key(t),t]));
+              if(shardCount!==bins.length || lookup.size!==tests.length || tests.length!==bins.flat().length ||
+                 !bins.flat().every(f=>lookup.has(f))) throw Error('manifest mismatch');
+              return bins[shardIndex-1].map(f=>lookup.get(f));
+            }
+            sort(tests) { return tests; }
+            cacheResults() {}
+          };
+          JS
+            extra=(--testSequencer "$RUNNER_TEMP/live.cjs")
+          fi
+          start=$(date +%s%3N)
+          set +e
+          /usr/bin/time -f '%U %S %M' -o "$RUNNER_TEMP/usage" pnpm exec jest --max-workers=4 --shard="$SHARD/3" --json --outputFile="$RUNNER_TEMP/reports/native.json" --testLocationInResults "${extra[@]}"
+          status=$?
+          set -e
+          end=$(date +%s%3N)
+          printf '{"mode":"%s","shard":%s,"startMs":%s,"endMs":%s,"vcpus":%s,"exitCode":%s}\n' "$MODE" "$SHARD" "$start" "$end" "$(nproc)" "$status" > "$RUNNER_TEMP/measurement.json"
+          exit "$status"
+      - name: Publish evidence (counts and identities only)
+        if: always()
+        working-directory: upstream/src-ui
+        run: |
+          python3 - <<'PY2'
+          import json, os, pathlib
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          m=json.loads((root/'measurement.json').read_text())
+          import hashlib
+          u,s,rss=(root/'usage').read_text().splitlines()[-1].split()
+          m.update(cpuSec=float(u)+float(s),maxRssKiB=int(rss))
+          if m['mode']=='live':
+              data=(root/'assignment.json').read_bytes()
+              m['planDigest']=hashlib.sha256(data).hexdigest()
+              m['assigned']=json.loads(data)[m['shard']-1]
+          suites=[]
+          for p in sorted((root/'reports').glob('*.json')):
+              if p.name in ('queue-summary.json','order.json'): continue
+              d=json.loads(p.read_text())
+              for s in d['testResults']:
+                  suites.append({'file':os.path.relpath(s['name'],os.getcwd()),'durationMs':max(0,s.get('endTime',0)-s.get('startTime',0)) if s.get('startTime') and s.get('endTime') else None,'tests':[{'name':a['fullName'],'status':a['status'],'location':a.get('location')} for a in s['assertionResults']]})
+          m['suites']=suites
+          (root/'evidence.json').write_text(json.dumps(m))
+          PY2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-${{ matrix.shard }}
+          path: ${{ runner.temp }}/evidence.json
+          if-no-files-found: error
+  verify:
+    if: always()
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: evidence
+      - name: Verify exact manifest and summarize test-phase metrics
+        run: |
+          python3 - <<'PY2'
+          import collections,json,pathlib
+          base=pathlib.Path('evidence')
+          expected=(base/'manifest/manifest.txt').read_text().splitlines()
+          rows=[json.loads(p.read_text()) for p in sorted(base.glob('evidence-*/evidence.json'))]
+          assert len(rows)==3 and {r['shard'] for r in rows}=={1,2,3}, 'Missing shard evidence'
+          assert len({r['vcpus'] for r in rows})==1, 'Mismatched runner CPU counts'
+          suites=[s for r in rows for s in r['suites']]
+          assert collections.Counter(s['file'] for s in suites)==collections.Counter(expected), 'Missing or duplicated suites'
+          assert all(r['mode']==__import__('os').environ['MODE'] for r in rows)
+          if rows[0]['mode']=='live':
+              assert len(set(r['planDigest'] for r in rows))==1
+              assert all(sorted(r['assigned'])==sorted(s['file'] for s in r['suites']) for r in rows)
+          counts=collections.Counter(t['status'] for s in suites for t in s['tests'])
+          print('TEST_PHASE_WALL_MS',max(r['endMs'] for r in rows)-min(r['startMs'] for r in rows))
+          print('TEST_PHASE_RUNNER_MS',sum(r['endMs']-r['startMs'] for r in rows))
+          print('SUITES',len(suites),'TEST_OUTCOMES',dict(counts))
+          import hashlib
+          identities=sorted((s['file'],t['name'],t['status']) for s in suites for t in s['tests'])
+          print('TEST_IDENTITY_SHA256',hashlib.sha256(json.dumps(identities,separators=(',',':')).encode()).hexdigest())
+          assert all(r['exitCode']==0 for r in rows) and not counts['failed'], 'Test failures; not valid savings proof'
+          # Public native control 50651070760, same upstream and test outcomes.
+          assert counts == {'passed': 1980} and len(expected) == len(set(expected)) == 201
+          assert hashlib.sha256(json.dumps(identities,separators=(',',':')).encode()).hexdigest() == '0f6dbec451d837ad773a6cab687c26f425024356c853c01a37a8f7c83ec51957'
+          PY2
